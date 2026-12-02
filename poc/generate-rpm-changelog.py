@@ -80,11 +80,19 @@ def fetch(
 # ADDRESSED_CVE_RE: The specific `* Addresses CVE-XXXX-XXXXX` line
 HEADING_RE = re.compile(r"^\s*(#+)\s*(.*?)\s*#*\s*$")
 ADDRESSED_CVE_RE = re.compile(r"^\s*[-*]\s+Addresses\s+\[?(CVE-\d{4}-\d+)\b")
-def extract_cves(release_notes: str) -> list[str]:
+def extract_cves(
+    release_notes: str,
+    from_section: str | None = "security"
+) -> list[str]:
     """Given `release_notes`, extracts the CVEs conforming to the format
-    specified in https://github.com/podman-container-tools/podman/pull/30113"""
+    specified in https://github.com/podman-container-tools/podman/pull/30113.
+
+    `from_section` (case insensitive) can be used to change the section from
+    which the CVEs should be parsed. If set to `None`, all sections will be
+    parsed."""
+    wanted = from_section.casefold() if from_section is not None else None
     cves = []
-    security_level = None
+    section_level = None
 
     for line in release_notes.splitlines():
         heading = HEADING_RE.match(line)
@@ -94,17 +102,16 @@ def extract_cves(release_notes: str) -> list[str]:
             title = heading.group(2).strip()
 
             # A heading at the same or higher level ends the current section.
-            if security_level is not None and level <= security_level:
-                security_level = None
+            if section_level is not None and level <= section_level:
+                section_level = None
 
-            if security_level is None and title.casefold() == "security":
-                security_level = level
+            if section_level is None and title.casefold() == wanted:
+                section_level = level
 
             continue
 
-        if security_level is not None:
-            match = ADDRESSED_CVE_RE.match(line)
-            if match:
+        if wanted is None or section_level is not None:
+            if match := ADDRESSED_CVE_RE.match(line):
                 cves.append(match.group(1))
 
     # Remove duplicates while preserving order.
