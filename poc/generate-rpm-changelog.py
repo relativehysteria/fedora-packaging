@@ -13,6 +13,10 @@
 #
 # The goal is to automate as much of the changelog generation as
 # possible without unnecessarily blocking an upstream release.
+#
+# The stdout of this script should be used during `propose-downstream` in the
+# `changelog-entry` command as documented by packit here:
+# https://packit.dev/docs/configuration/actions#syncing-the-release
 
 import argparse
 import sys
@@ -250,7 +254,8 @@ def parse_env_and_args() -> argparse.Namespace:
         ),
     }
 
-    env_info = "Required environment variables (provided by Packit):\n"
+    env_info = "Required environment variables (provided by Packit in the" + \
+        " `changelog-entry` command of `propose-downstream`):\n"
     env_info += "\n".join(
         f"    {name}\n        {description}"
         for name, (_, description) in required_env.items()
