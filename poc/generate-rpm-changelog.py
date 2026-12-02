@@ -113,7 +113,16 @@ def extract_cves(release_notes: str) -> list[str]:
 
 def get_release_notes(git_org: str, git_repo: str, tag: str) -> str:
     """Fetch the release notes for `git_org/git_repo:tag` from GitHub."""
-    # NOTE: POC; this is the ~actual 6.2.0 podman changelog
+    url = f"{GITHUB_API}/repos/{git_org}/{git_repo}/releases/tags/{tag}"
+    headers = { "Accept": "application/vnd.github+json" }
+    release_data = json.loads(fetch(url, headers))
+    return release_data.get("body") or ""
+
+
+# NOTE: POC
+def get_release_notes_mock(*args, **kwargs) -> str:
+    """MOCK FOR get_release_notes that returns the ~actual 6.2.0 podman
+    changelog."""
     return """# Release Notes
 
 ## 6.2.0
@@ -126,7 +135,7 @@ def get_release_notes(git_org: str, git_repo: str, tag: str) -> str:
 - The `podman push` command now supports a new option, `--platform`, which selects and pushes a single platform-specific manifest instead of the entire list.
 - The `podman kube play` command now supports a new option, `--validate`, which determines how unrecognized YAML fields are handled ([#18332](https://github.com/podman-container-tools/podman/issues/18332))."""
 
-    # NOTE: POC; this is just a sample changelog to show what doesn't get parsed
+    # This is just a sample changelog to show what doesn't get parsed
     return """### Security
 - Addresses [CVE-2025-11395](https://github.com/podman-container-tools/container-libs/security/advisories/GHSA-3gcv-x57j-xqxv), where importing images containing crafted layer tarballs with the podman load command, or importing volumes containing crafted symlinks with podman volume import, allows overwriting files on the host.
 * Addresses [CVE-2026-79699](https://github.com/podman-container-tools/container-libs/security/advisories/GHSA-mmq6-9mjh-hvq3), though we do not believe it is exploitable through the Podman command line.
@@ -139,11 +148,6 @@ def get_release_notes(git_org: str, git_repo: str, tag: str) -> str:
 - Updated Image to v5.39.3
 - Updated Storage to v1.62.1
 - Addresses CVE-2025-12345 -- outside of the Security section, won't be parsed."""
-
-    url = f"{GITHUB_API}/repos/{git_org}/{git_repo}/releases/tags/{tag}"
-    headers = { "Accept": "application/vnd.github+json" }
-    release_data = json.loads(fetch(url, headers))
-    return release_data.get("body") or ""
 
 
 # XXX: product: How about Fedora EPEL and other stuff?
@@ -363,7 +367,7 @@ def print_changelog(
 def main():
     args = parse_env_and_args()
 
-    release_notes = get_release_notes(
+    release_notes = get_release_notes_mock(
         args.git_org,
         args.git_repo,
         args.upstream_tag
