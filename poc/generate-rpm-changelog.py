@@ -306,30 +306,38 @@ def parse_env_and_args() -> argparse.Namespace:
     return args
 
 
-def main():
-    args = parse_env_and_args()
+def generate_changelog_lines(
+    cves: list[str],
+    bz_component: str,
+    bz_product: str
+) -> (list[str], list[tuple[str, BugzillaLookupError]]):
+    """Fetches the issues for each CVE and generates a changelog line for each.
 
-    # Fetch the release notes for this release and parse out the CVEs.
-    release_notes = get_release_notes(
-        args.git_org, args.git_repo, args.upstream_tag)
-    cves = extract_cves(release_notes)
-
+    Returns (changelog_lines, (cve, BugzillaLookupError))
+    """
     # Fetch the issues for each CVE and generate a changelog line for them.
     changelog_lines = []
     warnings = []
     for cve in cves:
         try:
-            bug_ids = get_bugzilla_issues(
-                cve, args.bugzilla_component, args.bugzilla_product)
+            bug_ids = get_bugzilla_issues(cve, bz_component, bz_product)
         except BugzillaLookupError as e:
-            warnings.append(f"{cve}: {e}")
+            warnings.append((cve, e))
             continue
 
         fixes  = ", ".join(f"fixes rhbz#{bug_id}" for bug_id in bug_ids)
         changelog_lines.append(f"{cve}: {fixes}")
+    return (changelog_lines, warnings)
 
-    # Print out the warnings for maintainers without aborting the whole update
-    # process.
+
+def print_changelog(
+    upstream_version: str,
+    changelog_lines: list[str],
+    warnings: list[tuple[str, BugzillaLookupError]],
+):
+    """Prints out the final output of the script; changelog to stdout, warnings
+    to stderr.
+    """
     # TODO: Verify that these warnings do actually show up somewhere. :D Though
     # it would be better if the maintainers were pinged instead of having to
     # check the upstream Packit output.
@@ -340,16 +348,34 @@ def main():
               "references.")
         eprint("Please inspect the following CVEs manually:")
 
-        for warning in warnings:
-            eprint(f"  - {warning}")
+        for cve, warning in warnings:
+            eprint(f"  - {cve}: {str(warning)}")
 
         eprint("\nPlease verify the corresponding Bugzilla issues before "
               "submitting the update.\n")
 
     eprint("Generated RPM changelog:")
-    print(f"- Update to {args.upstream_version} upstream release")
+    print(f"- Update to {upstream_version} upstream release")
     for line in changelog_lines:
         print(f"- Addresses {line}")
+
+
+def main():
+    args = parse_env_and_args()
+
+    release_notes = get_release_notes(
+        args.git_org,
+        args.git_repo,
+        args.upstream_tag
+    )
+
+    changelog_lines, warnings = generate_changelog_lines(
+        extract_cves(release_notes),
+        args.bugzilla_component,
+        args.bugzilla_product
+    )
+
+    print_changelog(args.upstream_version, changelog_lines, warnings)
 
 
 if __name__ == "__main__":
