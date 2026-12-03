@@ -1,35 +1,50 @@
 #!/usr/bin/env python3
 
-# TODO:
-# * Remove all `NOTE: POC` code.
-# * Figure out how to handle networking failures, including GitHub rate limits.
-# * Figure out what should be done in the case of [fedora-all] bugs when an
-#   update is released for a specific branch.
-
 # Bugzilla lookup is best-effort:
 # - Infrastructure/API failures are fatal.
 # - Missing or ambiguous CVE-to-bug mappings are warnings.
 # - Valid mappings are included even if other CVEs cannot be resolved.
 #
-# The goal is to automate as much of the changelog generation as
-# possible without unnecessarily blocking an upstream release.
-#
 # The stdout of this script should be used during `propose-downstream` in the
 # `changelog-entry` command as documented by packit here:
 # https://packit.dev/docs/configuration/actions#syncing-the-release
+#
+# The `fixes rhbz#<id>` references in the generated RPM changelog are
+# recognized by Bodhi and associate the Fedora package-tracking bugs with
+# the corresponding updates. With Bodhi's `close_bugs` option enabled (the
+# default), Bodhi updates the associated bugs as the update moves through
+# testing and stable, and closes the tracking bug when the update reaches
+# stable.
+#
+# Currently we can only track `[fedora-all]` bugs; it would be incorrect to
+# close a branch-dependent bug from another branch. Unfortunately, packit
+# doesn't pass any dist-git or branch information to the script and so it's
+# impossible to create branch-specific changelogs.
+#
+# The first associated update to reach stable closes the bug. Bodhi does not
+# wait for fixes in every affected branch. Subsequent branch updates can still
+# be recorded against the already-closed bug, as demonstrated by:
+# - https://bugzilla.redhat.com/show_bug.cgi?id=2509382
+# - https://bugzilla.redhat.com/show_bug.cgi?id=2509384
+# - https://bugzilla.redhat.com/show_bug.cgi?id=1881345
 
 import argparse
-import sys
-import re
-import subprocess
 import json
+import re
+import sys
+import time
+from collections.abc import Callable
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from os import getenv
+from urllib.error import HTTPError
 from urllib.parse import urlencode, urlparse
 from urllib.request import Request, urlopen
 
 
 # The user agent to use for all requests.
-USER_AGENT = "podman-changelog-generator/1.0"
+# TODO: Include a mail here?
+USER_AGENT = "rh-container-tools-changelog-generator/1.0"
 
 # How long to wait for HTTP endpoints (in seconds) before giving up.
 HTTP_TIMEOUT = 20
@@ -46,34 +61,132 @@ class BugzillaLookupError(Exception):
 
 
 def eprint(*args, **kwargs):
-    """Wrapper around `print()` that uses stderr as its output."""
+    """Wrapper around `print()` that outputs to stderr."""
     print(*args, file=sys.stderr, **kwargs)
 
 
-# TODO: Errors are not handled. Ok for POC; the final version MUST have a
-# somewhat robust networking error handler.
+RetryCallback = Callable[[Exception, int], float | None]
+
+
+def _retry_after_seconds(headers) -> float | None:
+    """Parse an HTTP Retry-After header as seconds or an HTTP date."""
+    value = headers.get("Retry-After")
+    if not value:
+        return None
+
+    try:
+        return max(0.0, float(value))
+    except (TypeError, ValueError):
+        try:
+            retry_at = parsedate_to_datetime(value)
+            if retry_at.tzinfo is None:
+                retry_at = retry_at.replace(tzinfo=timezone.utc)
+            return max(
+                0.0,
+                (retry_at - datetime.now(timezone.utc)).total_seconds(),
+            )
+        except (TypeError, ValueError, OverflowError):
+            return None
+
+
+def _backoff(attempt: int, min_secs: float = 30.0) -> float:
+    """Return capped exponential backoff for a 1-based failed-attempt number, in
+    seconds."""
+    return min(2 ** (attempt - 1), min_secs)
+
+
+def default_retry_callback(error: Exception, attempt: int) -> float | None:
+    """Generic retry policy for transient HTTP and transport failures.
+
+    Return the delay before retrying, or `None` to propagate the error.
+    `attempt` is the 1-based number of the request that just failed.
+    """
+    if isinstance(error, HTTPError):
+        if error.code not in {408, 429, 500, 502, 503, 504}:
+            return None
+
+        retry_after = _retry_after_seconds(error.headers)
+        return retry_after if retry_after is not None else _backoff(attempt)
+
+    # urllib wraps many transport failures (DNS, TLS, socket errors) in
+    # OSError-derived exceptions.
+    if isinstance(error, OSError):
+        return _backoff(attempt)
+
+    return None
+
+
+def github_retry_callback(error: Exception, attempt: int) -> float | None:
+    """Generic HTTP retries plus GitHub-specific 403 rate-limit handling."""
+    if not isinstance(error, HTTPError) or error.code != 403:
+        return default_retry_callback(error, attempt)
+
+    headers = error.headers
+    error_body = error.read().decode("utf-8", errors="replace").casefold()
+    retry_after = _retry_after_seconds(headers)
+    primary_limit_exhausted = headers.get("X-RateLimit-Remaining") == "0"
+    rate_limit_message = "rate limit" in error_body
+
+    # A GitHub 403 is not automatically a rate limit, so retry only when the
+    # response says so.
+    if not (retry_after or primary_limit_exhausted or rate_limit_message):
+        return None
+
+    if retry_after:
+        return retry_after
+
+    if primary_limit_exhausted:
+        reset_at = headers.get("X-RateLimit-Reset")
+        if reset_at:
+            try:
+                return max(0.0, float(reset_at) - time.time())
+            except (TypeError, ValueError):
+                pass
+
+    # GitHub recommends waiting at least one minute for secondary rate limits
+    # when no more specific retry time is supplied.
+    return max(60.0, _backoff(attempt))
+
+
 def fetch(
     url: str,
     extra_headers: dict[str, str],
     timeout: int = HTTP_TIMEOUT,
     retries: int = 3,
+    retry_callback: RetryCallback = default_retry_callback,
 ) -> str:
-    """Fetches data from a remote `url`, implementing a timeout and retries."""
-    retries = max(retries, 0)
+    """Fetch a URL, delegating all retry decisions to `retry_callback`.
 
-    headers={ "User-Agent": USER_AGENT }
+    The callback receives the exception and the 1-based failed-attempt number.
+    It returns a delay in seconds to retry, or `None` to propagate the error.
+    `retries` is the number of retries after the initial request.
+    """
+    headers = {"User-Agent": USER_AGENT}
     headers.update(extra_headers)
     request = Request(url, headers=headers)
+    retries = max(retries, 0)
 
-    while True:
-        retries -= 1
+    for attempt in range(1, retries + 2):
         try:
             with urlopen(request, timeout=timeout) as response:
-                return response.read().decode()
-        except Exception as e:
-            # TODO: Actually handle errors such as retry-after, etc.
-            if retries < 0:
-                raise e
+                return response.read().decode("utf-8")
+        except Exception as error:
+            if attempt > retries:
+                raise
+
+            delay = retry_callback(error, attempt)
+            if delay is None:
+                raise
+
+            delay = max(0.0, float(delay))
+            host = urlparse(url).hostname or "remote host"
+            eprint(
+                f"WARNING: Request to {host} failed ({error}); "
+                f"retrying in {delay:.1f}s (retry {attempt}/{retries})."
+            )
+            time.sleep(delay)
+
+    raise RuntimeError(f"Request to {url} failed after {retries + 1} attempts")
 
 
 # HEADING_RE: Markdown heading; #, ##, ###, etc.
@@ -118,11 +231,12 @@ def extract_cves(
     return list(dict.fromkeys(cves))
 
 
-def get_release_notes(git_org: str, git_repo: str, tag: str) -> str:
+def fetch_release_notes(git_org: str, git_repo: str, tag: str) -> str:
     """Fetch the release notes for `git_org/git_repo:tag` from GitHub."""
     url = f"{GITHUB_API}/repos/{git_org}/{git_repo}/releases/tags/{tag}"
     headers = { "Accept": "application/vnd.github+json" }
-    release_data = json.loads(fetch(url, headers))
+    release_data = json.loads(
+        fetch(url, headers, retry_callback=github_retry_callback))
     return release_data.get("body") or ""
 
 
@@ -157,20 +271,15 @@ def get_release_notes_mock(*args, **kwargs) -> str:
 - Addresses CVE-2025-12345 -- outside of the Security section, won't be parsed."""
 
 
-# XXX: product: How about Fedora EPEL and other stuff?
 def get_bugzilla_issues(
     cve: str,
     component: str,
     product: str = "Fedora",
 ) -> list[int]:
-    """Find the Fedora tracking bug(s) for a full CVE identifier `cve` for
+    """Find the unique Fedora tracking bug for a full CVE identifier `cve` for
     `component` (such as podman, buildah, containers-common).
 
-    Returns the IDs of the parent issue(s) and the package-specific
-    tracking issue.
-
-    NOTE: We intentionally only resolve direct parent relationships.
-    More complicated Bugzilla dependency trees are not traversed.
+    Returns the ID of the package-specific Fedora tracking issue.
     """
     if not re.fullmatch(r"CVE-\d{4}-\d+", cve):
         raise ValueError(f"Invalid CVE identifier: {cve}")
@@ -183,7 +292,7 @@ def get_bugzilla_issues(
         "short_desc_type": "substring",
         "short_desc": cve,
         "include_fields": (
-            "id,summary,product,component,blocks"
+            "id,summary,product,component,status,resolution"
         ),
         "limit": 100,
     }
@@ -213,18 +322,41 @@ def get_bugzilla_issues(
 
         return set()
 
-    matches = [
+    # Match the requested product/component and the complete CVE.
+    component_matches = [
         bug for bug in bugs
         if product.casefold() in normalize_field(bug.get("product"))
         and component.casefold() in normalize_field(bug.get("component"))
-        and cve_pattern.search(bug.get("summary", ""))
+        and isinstance(bug.get("summary"), str)
+        and cve_pattern.search(bug["summary"])
     ]
+
+    # Only [fedora-all] trackers are safe: this changelog may be used for
+    # updates to multiple Fedora branches, and a branch-specific tracker could
+    # be closed by an update for the wrong branch.
+    fedora_all_pattern = re.compile(r"\[fedora-all\]", re.IGNORECASE)
+    matches = [
+        bug for bug in component_matches
+        if fedora_all_pattern.search(bug.get("summary", ""))
+    ]
+
+    if not matches and component_matches:
+        details = ", ".join(
+            f"#{bug.get('id')}: {bug.get('summary')}"
+            for bug in component_matches
+        )
+        raise BugzillaLookupError(
+            f"Found no [fedora-all] {product}/{component} tracking bug for "
+            f"{cve}; only branch-specific tracking bugs were found: {details}"
+        )
 
     if not matches:
         raise BugzillaLookupError(
-            f"No {product}/{component} tracking bug found for {cve}."
+            f"No [fedora-all] {product}/{component} tracking bug found for "
+            f"{cve}."
         )
 
+    # Multiple trackers are ambiguous, so don't guess.
     if len(matches) > 1:
         details = ", ".join(
             f"#{bug.get('id')}: {bug.get('summary')}"
@@ -234,20 +366,22 @@ def get_bugzilla_issues(
             f"Multiple {component} tracking bugs found for {cve}: {details}"
         )
 
+    # Exactly one suitable tracker was found.
     tracker = matches[0]
     tracker_id = int(tracker["id"])
 
-    # Fedora tracking bugs block their parent CVE issue.
-    # We can obtain the parent's numeric ID from this relationship
-    # even when we cannot access the parent issue itself.
-    parent_ids = [
-        int(bug_id)
-        for bug_id in tracker.get("blocks", [])
-        if str(bug_id).isdigit() and int(bug_id) > 0
-    ]
+    # If closed, a tracker may still be relevant to later branch updates, so
+    # include it as long as the CVE/package match is unique.
+    if (
+        tracker.get("resolution")
+        or str(tracker.get("status", "")).upper() == "CLOSED"
+    ):
+        eprint(
+            f"INFO: {product}/{component} tracking bug #{tracker_id} for {cve} "
+            "is already closed; including it in the changelog anyway."
+        )
 
-    # Include the parent first, followed by the actual package tracker.
-    return list(dict.fromkeys(parent_ids + [tracker_id]))
+    return [tracker_id]
 
 
 def parse_env_and_args() -> argparse.Namespace:
@@ -321,7 +455,7 @@ def generate_changelog_lines(
     cves: list[str],
     bz_component: str,
     bz_product: str
-) -> (list[str], list[tuple[str, BugzillaLookupError]]):
+) -> tuple[list[str], list[tuple[str, BugzillaLookupError]]]:
     """Fetches the issues for each CVE and generates a changelog line for each.
 
     Returns (changelog_lines, (cve, BugzillaLookupError))
@@ -336,7 +470,7 @@ def generate_changelog_lines(
             warnings.append((cve, e))
             continue
 
-        fixes  = ", ".join(f"fixes rhbz#{bug_id}" for bug_id in bug_ids)
+        fixes = ", ".join(f"fixes rhbz#{bug_id}" for bug_id in bug_ids)
         changelog_lines.append(f"{cve}: {fixes}")
     return (changelog_lines, warnings)
 
@@ -362,9 +496,6 @@ def print_changelog(
         for cve, warning in warnings:
             eprint(f"  - {cve}: {str(warning)}")
 
-        eprint("\nPlease verify the corresponding Bugzilla issues before "
-              "submitting the update.\n")
-
     eprint("Generated RPM changelog:")
     print(f"- Update to {upstream_version} upstream release")
     for line in changelog_lines:
@@ -374,19 +505,26 @@ def print_changelog(
 def main():
     args = parse_env_and_args()
 
-    release_notes = get_release_notes_mock(
-        args.git_org,
-        args.git_repo,
-        args.upstream_tag
-    )
+    # We must not block the update.
+    try:
+        release_notes = fetch_release_notes_mock(
+            args.git_org,
+            args.git_repo,
+            args.upstream_tag
+        )
 
-    changelog_lines, warnings = generate_changelog_lines(
-        extract_cves(release_notes),
-        args.bugzilla_component,
-        args.bugzilla_product
-    )
+        changelog_lines, warnings = generate_changelog_lines(
+            extract_cves(release_notes),
+            args.bugzilla_component,
+            args.bugzilla_product
+        )
 
-    print_changelog(args.upstream_version, changelog_lines, warnings)
+        print_changelog(args.upstream_version, changelog_lines, warnings)
+
+    except Exception as e:
+        eprint(f"FAILED to generate changelog: {e}")
+        eprint("Falling back to single 'Updated to version' line.")
+        print_changelog(args.upstream_version, [], [])
 
 
 if __name__ == "__main__":
