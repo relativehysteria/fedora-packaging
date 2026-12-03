@@ -484,8 +484,8 @@ def print_changelog(
     to stderr.
     """
     # TODO: Verify that these warnings do actually show up somewhere. :D Though
-    # it would be better if the maintainers were pinged instead of having to
-    # check the upstream Packit output.
+    # it would be better if the Fedora packagers were pinged instead of having
+    # to check the upstream Packit output. Maybe try and send mail here?
     if warnings:
         eprint("\nWARNING: Some CVEs could not be automatically associated "
                "with Fedora Bugzilla issues.")
