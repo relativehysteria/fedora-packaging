@@ -189,10 +189,12 @@ def fetch(
     raise RuntimeError(f"Request to {url} failed after {retries + 1} attempts")
 
 
-# HEADING_RE: Markdown heading; #, ##, ###, etc.
-# ADDRESSED_CVE_RE: The specific `* Addresses CVE-XXXX-XXXXX` line
+# Matches a markdown heading; #, ##, ###, etc.
 HEADING_RE = re.compile(r"^\s*(#+)\s*(.*?)\s*#*\s*$")
+
+# Matches the specific `* Addresses CVE-XXXX-XXXXX` line
 ADDRESSED_CVE_RE = re.compile(r"^\s*[-*]\s+Addresses\s+\[?(CVE-\d{4}-\d+)\b")
+
 def extract_cves(
     release_notes: str,
     from_section: str | None = "security"
@@ -483,9 +485,9 @@ def print_changelog(
     """Prints out the final output of the script; changelog to stdout, warnings
     to stderr.
     """
-    # TODO: Verify that these warnings do actually show up somewhere. :D Though
-    # it would be better if the Fedora packagers were pinged instead of having
-    # to check the upstream Packit output. Maybe try and send mail here?
+    # It would be nice if Bugzilla maintainers got a mail about the CVEs that
+    # could now be potentially closed but won't be automatically, because the
+    # script couldn't reliably match them.
     if warnings:
         eprint("\nWARNING: Some CVEs could not be automatically associated "
                "with Fedora Bugzilla issues.")
