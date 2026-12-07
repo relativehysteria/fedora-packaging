@@ -242,37 +242,6 @@ def fetch_release_notes(git_org: str, git_repo: str, tag: str) -> str:
     return release_data.get("body") or ""
 
 
-# NOTE: POC
-def fetch_release_notes_mock(*args, **kwargs) -> str:
-    """MOCK FOR get_release_notes that returns the ~actual 6.2.0 podman
-    changelog."""
-    return """# Release Notes
-
-## 6.2.0
-### Security
-- Addresses CVE-2026-121885, untrusted image labels could be used to trick podman auto-update into restarting incorrect systemd units [GHSA-55rm-rwr7-q2wr](https://github.com/podman-container-tools/podman/security/advisories/GHSA-55rm-rwr7-q2wr).
-- Addresses CVE-2026-111361, malicious containers images could be able to bypass Digest and Signature validation [GHSA-pggw-qqjf-6cxw](https://github.com/podman-container-tools/container-libs/security/advisories/GHSA-pggw-qqjf-6cxw).
-- Addresses CVE-2026-123876, default seccomp profile socket deny rule could be bypass by a malicious container.
-
-### Features
-- The `podman push` command now supports a new option, `--platform`, which selects and pushes a single platform-specific manifest instead of the entire list.
-- The `podman kube play` command now supports a new option, `--validate`, which determines how unrecognized YAML fields are handled ([#18332](https://github.com/podman-container-tools/podman/issues/18332))."""
-
-    # This is just a sample changelog to show what doesn't get parsed
-    return """### Security
-- Addresses [CVE-2025-11395](https://github.com/podman-container-tools/container-libs/security/advisories/GHSA-3gcv-x57j-xqxv), where importing images containing crafted layer tarballs with the podman load command, or importing volumes containing crafted symlinks with podman volume import, allows overwriting files on the host.
-* Addresses [CVE-2026-79699](https://github.com/podman-container-tools/container-libs/security/advisories/GHSA-mmq6-9mjh-hvq3), though we do not believe it is exploitable through the Podman command line.
-* Addresses [CVE-2026-79705](./some_file_etc), likewise probbaly not exploitable through the Podman command line.
-- CVE-2025-12345 -- without the 'Addresses prefix', won't be parsed.
-
-### Misc
-- Updated Buildah to v1.43.4
-- Updated Common to v0.67.2
-- Updated Image to v5.39.3
-- Updated Storage to v1.62.1
-- Addresses CVE-2025-12345 -- outside of the Security section, won't be parsed."""
-
-
 def get_bugzilla_issues(
     cve: str,
     component: str,
@@ -515,7 +484,7 @@ def main():
 
     # We must not block the update.
     try:
-        release_notes = fetch_release_notes_mock(
+        release_notes = fetch_release_notes(
             args.git_org,
             args.git_repo,
             args.upstream_tag
