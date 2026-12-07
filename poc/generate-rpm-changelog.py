@@ -243,7 +243,7 @@ def fetch_release_notes(git_org: str, git_repo: str, tag: str) -> str:
 
 
 # NOTE: POC
-def get_release_notes_mock(*args, **kwargs) -> str:
+def fetch_release_notes_mock(*args, **kwargs) -> str:
     """MOCK FOR get_release_notes that returns the ~actual 6.2.0 podman
     changelog."""
     return """# Release Notes
@@ -288,6 +288,12 @@ def get_bugzilla_issues(
 
     # Search by summary rather than by CVE alias. Tracking bugs
     # generally have the CVE in their summary but don't have an alias.
+    #
+    # Most results will have 1 bug for this specific cve/component/product
+    # filter, sometimes more if there are duplicated or branch-specific bugs,
+    # so the limit of 100 is _extremely_ unlikely to ever be hit with this
+    # search, it's here as a catch-all thing. This is the reason why we don't
+    # implement paging here.
     params = {
         "product": product,
         "component": component,
