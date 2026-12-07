@@ -89,10 +89,12 @@ def _retry_after_seconds(headers) -> float | None:
             return None
 
 
-def _backoff(attempt: int, min_secs: float = 30.0) -> float:
-    """Return capped exponential backoff for a 1-based failed-attempt number, in
-    seconds."""
-    return min(2 ** (attempt - 1), min_secs)
+def _backoff(attempt: int, initial_secs: float = 1.0) -> float:
+    """Return exponentially increasing backoff."""
+    if attempt < 1:
+        raise ValueError("attempt must be >= 1")
+
+    return initial_secs * 2 ** (attempt - 1)
 
 
 def default_retry_callback(error: Exception, attempt: int) -> float | None:
@@ -117,8 +119,8 @@ def default_retry_callback(error: Exception, attempt: int) -> float | None:
 
 
 def github_retry_callback(error: Exception, attempt: int) -> float | None:
-    """Generic HTTP retries plus GitHub-specific 403 rate-limit handling."""
-    if not isinstance(error, HTTPError) or error.code != 403:
+    """Generic HTTP retries plus GitHub-specific 403/429 rate-limit handling."""
+    if not isinstance(error, HTTPError) or error.code not in (403, 429):
         return default_retry_callback(error, attempt)
 
     headers = error.headers
@@ -127,12 +129,16 @@ def github_retry_callback(error: Exception, attempt: int) -> float | None:
     primary_limit_exhausted = headers.get("X-RateLimit-Remaining") == "0"
     rate_limit_message = "rate limit" in error_body
 
-    # A GitHub 403 is not automatically a rate limit, so retry only when the
+    # A GitHub 403/429 is not automatically a rate limit, so retry only when the
     # response says so.
-    if not (retry_after or primary_limit_exhausted or rate_limit_message):
+    if not (
+        retry_after is not None
+        or primary_limit_exhausted
+        or rate_limit_message
+    ):
         return None
 
-    if retry_after:
+    if retry_after is not None:
         return retry_after
 
     if primary_limit_exhausted:
@@ -145,7 +151,7 @@ def github_retry_callback(error: Exception, attempt: int) -> float | None:
 
     # GitHub recommends waiting at least one minute for secondary rate limits
     # when no more specific retry time is supplied.
-    return max(60.0, _backoff(attempt))
+    return _backoff(attempt, initial_secs=60.0)
 
 
 def fetch(
