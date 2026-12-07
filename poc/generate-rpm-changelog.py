@@ -438,7 +438,7 @@ def generate_changelog_lines(
     cves: list[str],
     bz_component: str,
     bz_product: str
-) -> tuple[list[str], list[tuple[str, BugzillaLookupError]]]:
+) -> tuple[list[str], list[tuple[str, Exception]]]:
     """Fetches the issues for each CVE and generates a changelog line for each.
 
     Returns (changelog_lines, (cve, BugzillaLookupError))
@@ -449,7 +449,7 @@ def generate_changelog_lines(
     for cve in cves:
         try:
             bug_ids = get_bugzilla_issues(cve, bz_component, bz_product)
-        except BugzillaLookupError as e:
+        except Exception as e:
             warnings.append((cve, e))
             continue
 
@@ -461,7 +461,7 @@ def generate_changelog_lines(
 def print_changelog(
     upstream_version: str,
     changelog_lines: list[str],
-    warnings: list[tuple[str, BugzillaLookupError]],
+    warnings: list[tuple[str, Exception]],
 ):
     """Prints out the final output of the script; changelog to stdout, warnings
     to stderr.
