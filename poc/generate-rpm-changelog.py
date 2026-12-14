@@ -1,12 +1,15 @@
 #!/usr/bin/env python3
 
 # Bugzilla lookup is best-effort:
-# - Infrastructure/API failures are fatal.
+# - External API failures must never block downstream release proposals.
+# - Each CVE is resolved independently; successful mappings are preserved.
 # - Missing or ambiguous CVE-to-bug mappings are warnings.
-# - Valid mappings are included even if other CVEs cannot be resolved.
+# - Failed lookups are reported, and subsequent CVEs are still attempted.
+# - If upstream release notes cannot be retrieved, fall back to a generic
+#   changelog entry.
 #
-# The stdout of this script should be used during `propose-downstream` in the
-# `changelog-entry` command as documented by packit here:
+# The stdout of this script should be used during `propose_downstream` in the
+# `changelog-entry` action as documented by packit here:
 # https://packit.dev/docs/configuration/actions#syncing-the-release
 #
 # The `fixes rhbz#<id>` references in the generated RPM changelog are
@@ -28,6 +31,9 @@
 # - https://bugzilla.redhat.com/show_bug.cgi?id=2509384
 # - https://bugzilla.redhat.com/show_bug.cgi?id=1881345
 
+# TODO: Remove all GitHub-related code once upstream merges
+# https://github.com/packit/packit/pull/2800.
+
 import argparse
 import json
 import re
@@ -46,8 +52,12 @@ from urllib.request import Request, urlopen
 # TODO: Include a mail here?
 USER_AGENT = "rh-container-tools-changelog-generator/1.0"
 
-# How long to wait for HTTP endpoints (in seconds) before giving up.
+# How long to wait for an individual HTTP operatiokn (in seconds).
 HTTP_TIMEOUT = 20
+
+# Maximum total time spent on release-note and Bugzilla lookups, including
+# retries and backoff delays. This can be overriden with --timeout-minutes.
+DEFAULT_TIMEOUT_MINUTES = 5.0
 
 # The Red Hat bugzilla endpoint.
 BUGZILLA_URL = "https://bugzilla.redhat.com"
@@ -58,6 +68,51 @@ GITHUB_API = "https://api.github.com"
 
 class BugzillaLookupError(Exception):
     """A Bugzilla issue could not be reliably associated with a CVE."""
+
+
+class TimeoutPoolExhausted(TimeoutError):
+    """The script's global time budget has been exhausted."""
+
+class TimeoutPool:
+    """A shared wall-clock budget for all network requests and retry waits."""
+    def __init__(self, timeout_seconds: float):
+        self.reset(timeout_seconds)
+
+    def reset(self, timeout_seconds: float) -> None:
+        """Reset the pool to `timeout_seconds`."""
+        if not 0 < timeout_seconds < float("inf"):
+            raise ValueError("timeout_seconds must be a finite positive number")
+
+        self.timeout_seconds = timeout_seconds
+        self.deadline = time.monotonic() + timeout_seconds
+
+    def remaining(self) -> float:
+        """Return the remaining time or raise `TimeoutPoolExhausted`."""
+        remaining = self.deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutPoolExhausted(
+                "Global timeout budget of "
+                f"{self.timeout_seconds / 60:g} minutes exhausted."
+            )
+        return remaining
+
+    def request_timeout(self, maximum: float) -> float:
+        """Return a request timeout capped by the remaining budget."""
+        return min(maximum, self.remaining())
+
+    def sleep(self, seconds: float) -> None:
+        """Sleep for the requested duration without exceeding the budget."""
+        remaining = self.remaining()
+        if seconds >= remaining:
+            raise TimeoutPoolExhausted(
+                "Global timeout budget would be exhausted by sleep"
+                f"({seconds:.1f}s requested, {remaining:.1f}s remaining)."
+            )
+
+        time.sleep(seconds)
+        self.remaining()
+
+TIMEOUT_POOL = TimeoutPool(DEFAULT_TIMEOUT_MINUTES * 60)
 
 
 def eprint(*args, **kwargs):
@@ -173,24 +228,40 @@ def fetch(
     retries = max(retries, 0)
 
     for attempt in range(1, retries + 2):
+        request_timeout = TIMEOUT_POOL.request_timeout(timeout)
         try:
-            with urlopen(request, timeout=timeout) as response:
-                return response.read().decode("utf-8")
+            with urlopen(request, timeout=request_timeout) as response:
+                result = response.read().decode("utf-8")
+            TIMEOUT_POOL.remaining()
+            return result
+        except TimeoutPoolExhausted:
+            pass
         except Exception as error:
+            # Fail on exhausted retries.
             if attempt > retries:
                 raise
 
+            # Fail if we weren't provided a delay to retry with.
             delay = retry_callback(error, attempt)
             if delay is None:
                 raise
 
+            # A delay was provided, make sure we don't exhaust our timeout pool.
             delay = max(0.0, float(delay))
+            remaining = TIMEOUT_POOL.remaining()
+            if delay >= remaining:
+                raise TimeoutPoolExhausted(
+                    "Global timeout budget would be exhausted by retry delay "
+                    f"({delay:.1f}s requested, {remaining:.1f}s remaining)."
+                ) from error
+
+            # Warn and retry!
             host = urlparse(url).hostname or "remote host"
             eprint(
                 f"WARNING: Request to {host} failed ({error}); "
                 f"retrying in {delay:.1f}s (retry {attempt}/{retries})."
             )
-            time.sleep(delay)
+            TIMEOUT_POOL.sleep(delay)
 
     raise RuntimeError(f"Request to {url} failed after {retries + 1} attempts")
 
@@ -405,14 +476,22 @@ def parse_env_and_args() -> argparse.Namespace:
     parser.add_argument("--bugzilla-component",
         help="Bugzilla component to search for tracking bugs "
              "(default: same as git-repo).")
-
-    # NOTE: I'm not quite sure we wanna filter by a specific product instead of
-    # trying to do a catch-all or whatever.
     parser.add_argument("--bugzilla-product", default="Fedora",
         help="Bugzilla product to search for tracking bugs "
              "(default: Fedora).")
 
+    timeout_minutes_str = "--timeout-minutes"
+    parser.add_argument(timeout_minutes_str, type=float,
+        default=DEFAULT_TIMEOUT_MINUTES,
+        help="Maximum total wall-clock time for all GitHub and Bugzilla "
+             "requests combined, including retries and backoff delays "
+             "(default: %(default)s minutes).")
+
     args = parser.parse_args()
+
+    # Validate our timeout pool.
+    if not 0 < args.timeout_minutes < float("inf"):
+        parser.error(f"{timeout_minutes_str} must be a finite positive number")
 
     # By default, the bugzilla component is the same as the repo.
     if args.bugzilla_component is None:
@@ -450,6 +529,9 @@ def generate_changelog_lines(
         try:
             bug_ids = get_bugzilla_issues(cve, bz_component, bz_product)
         except Exception as e:
+            # Intentionally catch all exceptions; each CVE lookup is
+            # independent, and a failure should not discard successfully
+            # resolved CVEs or prevent subsequent lookups.
             warnings.append((cve, e))
             continue
 
@@ -466,9 +548,6 @@ def print_changelog(
     """Prints out the final output of the script; changelog to stdout, warnings
     to stderr.
     """
-    # It would be nice if Bugzilla maintainers got a mail about the CVEs that
-    # could now be potentially closed but won't be automatically, because the
-    # script couldn't reliably match them.
     if warnings:
         eprint("\nWARNING: Some CVEs could not be automatically associated "
                "with Fedora Bugzilla issues.")
