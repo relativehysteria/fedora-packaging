@@ -43,6 +43,7 @@ from collections.abc import Callable
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from os import getenv
+from math import isfinite
 from urllib.error import HTTPError
 from urllib.parse import urlencode, urlparse
 from urllib.request import Request, urlopen
@@ -76,11 +77,7 @@ class TimeoutPoolExhausted(TimeoutError):
 class TimeoutPool:
     """A shared wall-clock budget for all network requests and retry waits."""
     def __init__(self, timeout_seconds: float):
-        self.reset(timeout_seconds)
-
-    def reset(self, timeout_seconds: float) -> None:
-        """Reset the pool to `timeout_seconds`."""
-        if not 0 < timeout_seconds < float("inf"):
+        if not isfinite(timeout_seconds) or timeout_seconds <= 0:
             raise ValueError("timeout_seconds must be a finite positive number")
 
         self.timeout_seconds = timeout_seconds
@@ -97,7 +94,7 @@ class TimeoutPool:
         return remaining
 
     def request_timeout(self, maximum: float) -> float:
-        """Return a request timeout capped by the remaining budget."""
+        """Return a per-request timeout bounded by the remaining budget."""
         return min(maximum, self.remaining())
 
     def sleep(self, seconds: float) -> None:
@@ -111,8 +108,6 @@ class TimeoutPool:
 
         time.sleep(seconds)
         self.remaining()
-
-TIMEOUT_POOL = TimeoutPool(DEFAULT_TIMEOUT_MINUTES * 60)
 
 
 def eprint(*args, **kwargs):
@@ -215,6 +210,8 @@ def fetch(
     timeout: int = HTTP_TIMEOUT,
     retries: int = 3,
     retry_callback: RetryCallback = default_retry_callback,
+    *,
+    timeout_pool: TimeoutPool,
 ) -> str:
     """Fetch a URL, delegating all retry decisions to `retry_callback`.
 
@@ -228,11 +225,11 @@ def fetch(
     retries = max(retries, 0)
 
     for attempt in range(1, retries + 2):
-        request_timeout = TIMEOUT_POOL.request_timeout(timeout)
         try:
+            request_timeout = timeout_pool.request_timeout(timeout)
             with urlopen(request, timeout=request_timeout) as response:
                 result = response.read().decode("utf-8")
-            TIMEOUT_POOL.remaining()
+            timeout_pool.remaining()
             return result
         except TimeoutPoolExhausted:
             pass
@@ -248,7 +245,7 @@ def fetch(
 
             # A delay was provided, make sure we don't exhaust our timeout pool.
             delay = max(0.0, float(delay))
-            remaining = TIMEOUT_POOL.remaining()
+            remaining = timeout_pool.remaining()
             if delay >= remaining:
                 raise TimeoutPoolExhausted(
                     "Global timeout budget would be exhausted by retry delay "
@@ -261,7 +258,7 @@ def fetch(
                 f"WARNING: Request to {host} failed ({error}); "
                 f"retrying in {delay:.1f}s (retry {attempt}/{retries})."
             )
-            TIMEOUT_POOL.sleep(delay)
+            timeout_pool.sleep(delay)
 
     raise RuntimeError(f"Request to {url} failed after {retries + 1} attempts")
 
@@ -310,12 +307,23 @@ def extract_cves(
     return list(dict.fromkeys(cves))
 
 
-def fetch_release_notes(git_org: str, git_repo: str, tag: str) -> str:
+def fetch_release_notes(
+    git_org: str,
+    git_repo: str,
+    tag: str,
+    *,
+    timeout_pool: TimeoutPool
+) -> str:
     """Fetch the release notes for `git_org/git_repo:tag` from GitHub."""
     url = f"{GITHUB_API}/repos/{git_org}/{git_repo}/releases/tags/{tag}"
     headers = { "Accept": "application/vnd.github+json" }
-    release_data = json.loads(
-        fetch(url, headers, retry_callback=github_retry_callback))
+    data = fetch(
+        url,
+        headers,
+        retry_callback=github_retry_callback,
+        timeout_pool=timeout_pool,
+    )
+    release_data = json.loads(data)
     return release_data.get("body") or ""
 
 
@@ -323,6 +331,8 @@ def get_bugzilla_issues(
     cve: str,
     component: str,
     product: str = "Fedora",
+    *,
+    timeout_pool: TimeoutPool,
 ) -> list[int]:
     """Find the unique Fedora tracking bug for a full CVE identifier `cve` for
     `component` (such as podman, buildah, containers-common).
@@ -353,7 +363,7 @@ def get_bugzilla_issues(
 
     url = f"{BUGZILLA_URL}/rest/bug?{urlencode(params)}"
     headers = { "Accept": "application/json" }
-    data = json.loads(fetch(url, headers))
+    data = json.loads(fetch(url, headers, timeout_pool=timeout_pool))
     bugs = data.get("bugs")
 
     if not isinstance(bugs, list):
@@ -490,7 +500,7 @@ def parse_env_and_args() -> argparse.Namespace:
     args = parser.parse_args()
 
     # Validate our timeout pool.
-    if not 0 < args.timeout_minutes < float("inf"):
+    if not isfinite(args.timeout_minutes) or args.timeout_minutes <= 0:
         parser.error(f"{timeout_minutes_str} must be a finite positive number")
 
     # By default, the bugzilla component is the same as the repo.
@@ -516,7 +526,9 @@ def parse_env_and_args() -> argparse.Namespace:
 def generate_changelog_lines(
     cves: list[str],
     bz_component: str,
-    bz_product: str
+    bz_product: str,
+    *,
+    timeout_pool: TimeoutPool,
 ) -> tuple[list[str], list[tuple[str, Exception]]]:
     """Fetches the issues for each CVE and generates a changelog line for each.
 
@@ -525,9 +537,15 @@ def generate_changelog_lines(
     # Fetch the issues for each CVE and generate a changelog line for them.
     changelog_lines = []
     warnings = []
-    for cve in cves:
+    for idx, cve in enumerate(cves):
         try:
-            bug_ids = get_bugzilla_issues(cve, bz_component, bz_product)
+            bug_ids = get_bugzilla_issues(
+                cve, bz_component, bz_product, timeout_pool=timeout_pool)
+        except TimeoutPoolExhausted as e:
+            # Keep mappings already collected, but do not start more lookups
+            # after the shared time budget has been exhausted.
+            warnings.extend((remaining_cve, e) for remaining_cve in cves[idx:])
+            break
         except Exception as e:
             # Intentionally catch all exceptions; each CVE lookup is
             # independent, and a failure should not discard successfully
@@ -566,19 +584,22 @@ def print_changelog(
 
 def main():
     args = parse_env_and_args()
+    timeout_pool = TimeoutPool(args.timeout_minutes * 60)
 
     # We must not block the update.
     try:
         release_notes = fetch_release_notes(
             args.git_org,
             args.git_repo,
-            args.upstream_tag
+            args.upstream_tag,
+            timeout_pool=timeout_pool,
         )
 
         changelog_lines, warnings = generate_changelog_lines(
             extract_cves(release_notes),
             args.bugzilla_component,
-            args.bugzilla_product
+            args.bugzilla_product,
+            timeout_pool=timeout_pool,
         )
 
         print_changelog(args.upstream_version, changelog_lines, warnings)
